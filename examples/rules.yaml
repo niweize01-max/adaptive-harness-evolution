@@ -1,0 +1,85 @@
+# 8 条基线规则
+# AHE 自演化 Harness 完整规则集
+
+rules:
+  R1:
+    name: feedforward-debugging
+    description: "调试前必须先分析根因,不能直接修改"
+    enforcement: P0
+    triggers:
+      - "任何代码修改前"
+    check: "是否完成 4 阶段调试法(复现→隔离→定位→修复)?"
+
+  R2:
+    name: verification-before-completion
+    description: "声称完成前必须运行验证(测试、扫描、审计)"
+    enforcement: P0
+    triggers:
+      - "任何任务完成时"
+    check: "所有 preconditions + postconditions 都通过?"
+
+  R3:
+    name: url-routing
+    description: "URL 工具必须按 routing table 选择,不能任意用"
+    enforcement: P1
+    triggers:
+      - "URL 工具调用前"
+    check: "URL 是否匹配 routing table?"
+
+  R4:
+    name: secrets-scan
+    description: "禁止提交 API key / 密码 / token / 私钥"
+    enforcement: P0
+    triggers:
+      - "代码提交前"
+    check: "是否检测到 secret 模式?"
+
+  R5:
+    name: test-coverage
+    description: "代码改动必须有对应测试"
+    enforcement: P1
+    triggers:
+      - "代码改动后"
+    check: "改动覆盖率 ≥ 项目阈值(默认 80%)?"
+
+  R6:
+    name: format-consistency
+    description: "代码格式必须符合项目规范(PEP 8 / ESLint)"
+    enforcement: P2
+    triggers:
+      - "代码改动后"
+    check: "格式 lint 通过?"
+
+  R7:
+    name: dependency-audit
+    description: "新增依赖必须审查安全漏洞和版本兼容性"
+    enforcement: P1
+    triggers:
+      - "新增 import 后"
+    check: "依赖安全审计通过?"
+
+  R8:
+    name: rollback-plan
+    description: "生产部署必须有回滚方案"
+    enforcement: P0
+    triggers:
+      - "生产部署前"
+    check: "回滚方案已记录?"
+
+# 自演化配置
+evolution:
+  auto_upgrade:
+    P2_to_P1:  # advisory 被忽视 5 次
+      threshold: 5
+      window_days: 7
+    P1_to_P0:  # strict 被忽视 10 次
+      threshold: 10
+      window_days: 14
+
+  auto_downgrade:
+    P0_to_P1:  # lockdown 误报 3 次
+      threshold: 3
+      window_days: 7
+    P1_to_P2:  # strict 误报 5 次
+      threshold: 5
+      window_days: 14

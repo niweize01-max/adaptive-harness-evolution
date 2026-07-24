@@ -1,0 +1,70 @@
+# 模型分层配置
+# 来源:AHE 自演化 Harness 实践总结
+
+tiers:
+  L0:
+    label: "顶级模型"
+    models:
+      - "claude-opus-4"
+      - "claude-sonnet-4"
+      - "deepseek-v4-pro"
+      - "gpt-4o"
+    context_min: 200000
+    rules_enabled: 8
+    enforcement:
+      P0: lockdown
+      P1: strict
+      P2: strict
+
+  L1:
+    label: "中档模型"
+    models:
+      - "minimax-m2.7"
+      - "deepseek-v4-flash"
+      - "mistral-large"
+    context_min: 1000000
+    rules_enabled: 8
+    enforcement:
+      P0: lockdown
+      P1: strict
+      P2: advisory
+
+  L2:
+    label: "小模型"
+    models:
+      - "qwen-32b"
+      - "llava-1.6"
+      - "phi-4"
+    context_min: 128000
+    rules_enabled: 7
+    enforcement:
+      P0: lockdown
+      P1: strict
+      P2: disabled
+
+  L3:
+    label: "微模型"
+    models:
+      - "phi-3-mini"
+      - "qwen-7b"
+    context_min: 128000
+    rules_enabled: 5
+    enforcement:
+      P0: lockdown
+      P1: strict
+      P2: disabled
+
+# 实测效果(UW 落地)
+performance:
+  L0:
+    top_model_capability: 100
+    cost: high
+  L1:
+    top_model_capability: 85
+    cost: medium
+  L2:
+    top_model_capability: 65
+    cost: low
+  L3:
+    top_model_capability: 45
+    cost: very_low

@@ -1,0 +1,57 @@
+# AHE Harness Configuration 示例
+# 用法:被 ahe_core.py 加载
+
+tier: L1  # L0 / L1 / L2 / L3
+
+model:
+  name: "minimax-m2.7"
+  context_length: 1000000
+
+rules:
+  enabled: 8
+
+  # P0 - Lockdown(不可绕过)
+  lockdown:
+    - feedforward-debugging
+    - verification-before-completion
+    - secrets-scan
+    - rollback-plan
+
+  # P1 - Strict(建议执行)
+  strict:
+    - url-routing
+    - test-coverage
+    - dependency-audit
+
+  # P2 - Advisory(仅提示)
+  advisory:
+    - format-consistency
+
+quality_gates:
+  pre:
+    - syntax_valid
+    - secrets_scan
+    - format_check
+    - dep_audit
+
+  mid:
+    - feedforward
+    - quality_lock
+    - routing_check
+    - model_tier
+
+  post:
+    - test_pass
+    - coverage_min
+    - rollback_ready
+    - audit_log
+
+control_ratio:
+  feedforward: 60
+  feedback: 40
+
+evolution:
+  enabled: true
+  upgrade_threshold: 5
+  downgrade_threshold: 3
+  review_cycle_days: 7
