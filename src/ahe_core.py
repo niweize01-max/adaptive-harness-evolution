@@ -10,6 +10,9 @@ AHE Core — Adaptive Harness Evolution 主引擎
 不包含:机器绑定加密、OpenClaw 集成(商业实现)
 """
 
+import ast
+import re
+import time
 from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 from enum import Enum
@@ -24,9 +27,10 @@ class Tier(Enum):
 
 
 class Enforcement(Enum):
-    LOCKDOWN = "P0"  # 不可绕过
-    STRICT = "P1"    # 建议执行
-    ADVISORY = "P2"  # 仅提示
+    LOCKDOWN = "P0"      # 不可绕过
+    STRICT = "P1"        # 建议执行
+    ADVISORY = "P2"      # 仅提示
+    DISABLED = "OFF"     # 当前 Tier 禁用
 
 
 @dataclass
@@ -107,10 +111,10 @@ class RuleEngine:
 
     # Tier → 启用的规则
     TIER_RULES = {
-        Tier.L0: list(range(8)),   # 8/8
-        Tier.L1: list(range(8)),   # 8/8
-        Tier.L2: [0, 1, 2, 3, 4, 5, 7],  # 7/8(去掉 R6 format-consistency)
-        Tier.L3: [0, 1, 3, 4, 7],  # 5/8(仅核心)
+        Tier.L0: list(range(8)),          # 8/8
+        Tier.L1: list(range(8)),          # 8/8
+        Tier.L2: [0, 1, 2, 3, 4, 6, 7],   # 7/8 (去掉 R6 format-consistency)
+        Tier.L3: [0, 1, 3, 4, 7],         # 5/8 (仅核心)
     }
 
     # Tier → Enforcement 调整
@@ -140,54 +144,146 @@ class RuleEngine:
         rules = []
         for i, base_rule in enumerate(self.BASE_RULES):
             if i in enabled_indices:
+                enf = tier_enf.get(base_rule.id, base_rule.enforcement)
                 rule = Rule(
                     id=base_rule.id,
                     name=base_rule.name,
                     description=base_rule.description,
-                    enforcement=tier_enf.get(base_rule.id, base_rule.enforcement),
-                    enabled=True,
+                    enforcement=enf,
+                    enabled=(enf != Enforcement.DISABLED),
                 )
                 rules.append(rule)
         return rules
 
     def list_active(self) -> List[Rule]:
-        return [r for r in self.rules if r.enabled]
+        return [r for r in self.rules if r.enabled and r.enforcement != Enforcement.DISABLED]
 
     def get_rule(self, rule_id: str) -> Optional[Rule]:
         return next((r for r in self.rules if r.id == rule_id), None)
 
 
+_SECRET_PATTERNS = [
+    re.compile(r"sk-[A-Za-z0-9]{16,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?i)(api[_-]?key|secret|password|token)\s*[:=]\s*['\"][^'\"]{8,}['\"]"),
+]
+
+
+def _timed_gate(gate_name: str, check_fn) -> QualityGateResult:
+    start = time.perf_counter()
+    passed, message = check_fn()
+    duration_ms = round((time.perf_counter() - start) * 1000, 3)
+    return QualityGateResult(gate_name, bool(passed), message, duration_ms)
+
+
 class QualityGates:
-    """12 道质量门(3 阶段 × 4 类型)"""
+    """12 道质量门(3 阶段 × 4 类型) — 基于任务载荷的真实确定性校验"""
 
     @staticmethod
     def run_pre_gates(task: dict) -> List[QualityGateResult]:
         """Pre-Gates: 动作执行前"""
+        code = task.get("code", "")
+        deps = task.get("dependencies", [])
+        blocked_deps = set(task.get("blocked_dependencies", []))
+
+        def check_syntax():
+            if not code:
+                return True, "No Python source provided"
+            try:
+                ast.parse(code)
+                return True, "Python AST parsed cleanly"
+            except SyntaxError as exc:
+                return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
+
+        def check_secrets():
+            payload = f"{code}\n{task.get('diff', '')}"
+            for pattern in _SECRET_PATTERNS:
+                if pattern.search(payload):
+                    return False, f"Potential secret matched: {pattern.pattern}"
+            return True, "No secret patterns matched"
+
+        def check_format():
+            bad_lines = [
+                i + 1 for i, line in enumerate(code.splitlines())
+                if line.endswith((" ", "\t"))
+            ]
+            if bad_lines:
+                return False, f"Trailing whitespace on lines {bad_lines[:5]}"
+            return True, "No trailing whitespace"
+
+        def check_deps():
+            flagged = [d for d in deps if d in blocked_deps]
+            if flagged:
+                return False, f"Blocked dependencies: {', '.join(flagged)}"
+            return True, f"Checked {len(deps)} dependencies"
+
         return [
-            QualityGateResult("syntax_valid", True, "Syntax OK", 1.2),
-            QualityGateResult("secrets_scan", True, "No secrets found", 2.1),
-            QualityGateResult("format_check", True, "Format OK", 1.5),
-            QualityGateResult("dep_audit", True, "Deps safe", 3.2),
+            _timed_gate("syntax_valid", check_syntax),
+            _timed_gate("secrets_scan", check_secrets),
+            _timed_gate("format_check", check_format),
+            _timed_gate("dep_audit", check_deps),
         ]
 
     @staticmethod
     def run_mid_gates(task: dict, model_tier: Tier) -> List[QualityGateResult]:
         """Mid-Gates: 动作执行中"""
+        def check_feedforward():
+            ok = bool(task.get("analysis_done", False))
+            return ok, "Pre-edit analysis recorded" if ok else "Missing analysis_done=True"
+
+        def check_quality_lock():
+            elapsed = float(task.get("elapsed_sec", 0.0))
+            limit = float(task.get("time_budget_sec", 300.0))
+            ok = elapsed <= limit
+            return ok, f"Elapsed {elapsed:.1f}s / {limit:.1f}s (tier={model_tier.value})"
+
+        def check_routing():
+            ok = bool(task.get("routing_verified", True))
+            return ok, "Tool routing verified" if ok else "Routing rule violated"
+
+        def check_tier():
+            required = task.get("required_max_tier", "L3")
+            order = {"L0": 0, "L1": 1, "L2": 2, "L3": 3}
+            ok = order[model_tier.value] <= order.get(required, 3)
+            return ok, f"Model tier={model_tier.value}, max_allowed={required}"
+
         return [
-            QualityGateResult("feedforward", True, "Analysis done", 0.5),
-            QualityGateResult("quality_lock", True, f"Progress OK (tier={model_tier.value})", 0.3),
-            QualityGateResult("routing_check", True, "Tool routing correct", 0.2),
-            QualityGateResult("model_tier", True, f"Model tier={model_tier.value}", 0.1),
+            _timed_gate("feedforward", check_feedforward),
+            _timed_gate("quality_lock", check_quality_lock),
+            _timed_gate("routing_check", check_routing),
+            _timed_gate("model_tier", check_tier),
         ]
 
     @staticmethod
     def run_post_gates(task: dict) -> List[QualityGateResult]:
         """Post-Gates: 动作执行后"""
+        def check_tests():
+            if "tests_passed" not in task:
+                return False, "Missing tests_passed verification flag"
+            ok = bool(task["tests_passed"])
+            return ok, "Tests passed" if ok else "Tests failed"
+
+        def check_coverage():
+            threshold = float(task.get("min_coverage_pct", 80.0))
+            cov = task.get("coverage_pct")
+            if cov is None:
+                return False, f"Missing coverage_pct (threshold {threshold:.1f}%)"
+            ok = float(cov) >= threshold
+            return ok, f"Coverage {float(cov):.1f}% vs threshold {threshold:.1f}%"
+
+        def check_rollback():
+            plan = str(task.get("rollback_plan", "")).strip()
+            return bool(plan), "Rollback plan present" if plan else "Missing rollback_plan"
+
+        def check_audit():
+            ok = bool(task.get("audit_log_enabled", True))
+            return ok, "Audit log enabled" if ok else "Audit logging disabled"
+
         return [
-            QualityGateResult("test_pass", True, "All tests pass", 5.2),
-            QualityGateResult("coverage_min", True, "Coverage 87% ≥ 80%", 2.1),
-            QualityGateResult("rollback_ready", True, "Rollback plan ready", 0.5),
-            QualityGateResult("audit_log", True, "Audit log written", 0.3),
+            _timed_gate("test_pass", check_tests),
+            _timed_gate("coverage_min", check_coverage),
+            _timed_gate("rollback_ready", check_rollback),
+            _timed_gate("audit_log", check_audit),
         ]
 
 
@@ -275,13 +371,14 @@ class AHE:
         passed = sum(1 for g in all_gates if g.passed)
         total = len(all_gates)
 
-        for g in all_gates:
+        for idx, g in enumerate(all_gates, 1):
             status = "PASS" if g.passed else "FAIL"
-            print(f"[AHE] Quality gate {passed}/{total}: {status} - {g.gate_name}")
+            print(f"[AHE] Quality gate {idx}/{total}: {status} - {g.gate_name} ({g.message})")
 
         return {
             "tier": self.tier.value,
             "active_rules": len(active_rules),
             "gates_passed": passed,
             "gates_total": total,
+            "results": all_gates,
         }
